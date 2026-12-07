@@ -13,32 +13,55 @@ import { vidprimeExtract } from "./vidprime.js";
 import { hexaExtract } from "./hexa.js";
 import { xpassExtract } from "./xpass.js";
 import { autoembedExtract } from "./autoembed.js";
+import { createHash } from "node:crypto";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const wasmCache = new Map();
+// Compiled modules are immutable and reusable, but the cache must be bounded: a rotating
+// `w` used to mint a fresh entry on every call (and Math.random() guaranteed a miss).
+const WASM_CACHE_MAX = 60;
+const wasmCache = new Map(); // key -> Promise<WebAssembly.Module>, insertion-ordered LRU
+
+function wasmGet(key) {
+  if (!wasmCache.has(key)) return undefined;
+  const p = wasmCache.get(key);
+  wasmCache.delete(key);
+  wasmCache.set(key, p); // most-recently used last
+  return p;
+}
+
+function wasmSet(key, p) {
+  if (wasmCache.has(key)) wasmCache.delete(key);
+  wasmCache.set(key, p);
+  if (wasmCache.size > WASM_CACHE_MAX) wasmCache.delete(wasmCache.keys().next().value);
+  // A failed compile/fetch must not be cached forever, nor resurrected after eviction.
+  p.catch(() => {
+    if (wasmCache.get(key) === p) wasmCache.delete(key);
+  });
+}
 
 async function getWasmModule(vs) {
   if (vs.wasm_url) {
-    const key = `u:${vs.w ?? vs.wasm_url}`;
-    if (!wasmCache.has(key)) {
-      wasmCache.set(
-        key,
-        fetch(vs.wasm_url, { credentials: "omit" })
-          .then((r) => r.arrayBuffer())
-          .then((b) => WebAssembly.compile(b)),
-      );
+    const key = `u:${vs.wasm_url}`;
+    let p = wasmGet(key);
+    if (!p) {
+      p = fetch(vs.wasm_url, { credentials: "omit" })
+        .then((r) => r.arrayBuffer())
+        .then((b) => WebAssembly.compile(b));
+      wasmSet(key, p);
     }
-    return wasmCache.get(key);
+    return p;
   }
   if (vs.wasm) {
-    const key = `b:${vs.w ?? Math.random()}`;
-    if (!wasmCache.has(key)) {
-      const bin = Buffer.from(vs.wasm, "base64");
-      wasmCache.set(key, WebAssembly.compile(bin));
+    const bin = Buffer.from(vs.wasm, "base64");
+    const key = `b:${createHash("sha1").update(bin).digest("hex")}`;
+    let p = wasmGet(key);
+    if (!p) {
+      p = WebAssembly.compile(bin);
+      wasmSet(key, p);
     }
-    return wasmCache.get(key);
+    return p;
   }
   return null;
 }
@@ -58,13 +81,16 @@ async function decryptStreamUrls(encB64, vs) {
   return text.split("\n").filter(Boolean);
 }
 
-async function vidsrcFetch(url, referer) {
+async function vidsrcFetch(url, referer, signal) {
+  const signals = [AbortSignal.timeout(6000)];
+  if (signal) signals.push(signal);
   return fetch(url, {
     headers: { "User-Agent": UA, Referer: referer },
+    signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
   });
 }
 
-async function vidsrcExtract(type, tmdbId, season, episode) {
+async function vidsrcExtract(type, tmdbId, season, episode, signal) {
   try {
     const isTV = type !== "movie";
     const srcPath = isTV
@@ -74,6 +100,7 @@ async function vidsrcExtract(type, tmdbId, season, episode) {
     const apiResp = await vidsrcFetch(
       `https://vidsrc.sh/vs_src.php?type=${isTV ? "tv" : "movie"}&id=${srcPath}`,
       "https://vidsrc.sh/",
+      signal,
     );
     const srcText = await apiResp.text();
     let src;
@@ -84,14 +111,14 @@ async function vidsrcExtract(type, tmdbId, season, episode) {
     }
     if (!src) return [];
 
-    const landResp = await vidsrcFetch(src, "https://vidsrc.sh/");
+    const landResp = await vidsrcFetch(src, "https://vidsrc.sh/", signal);
     const landHtml = await landResp.text();
     const cfgMatch = landHtml.match(/window\.CFG\s*=\s*(\{[^}]+\})/);
     if (!cfgMatch) return [];
     const cfg = JSON.parse(cfgMatch[1]);
     const origin = new URL(src).origin;
 
-    const playerResp = await vidsrcFetch(origin + cfg.playerUrl, origin + "/");
+    const playerResp = await vidsrcFetch(origin + cfg.playerUrl, origin + "/", signal);
     const playerHtml = await playerResp.text();
     const configMatch = playerHtml.match(/window\.CONFIG\s*=\s*(\{.*?\});/s);
     if (!configMatch) return [];
@@ -106,7 +133,7 @@ async function vidsrcExtract(type, tmdbId, season, episode) {
       streamApiUrl = `https://data.vidsrc.sh/api.php?type=movie&tmdb=${tmdbId}&stream_urls&api_token=${encodeURIComponent(config.apiToken)}`;
     }
 
-    const streamResp = await vidsrcFetch(streamApiUrl, origin + "/");
+    const streamResp = await vidsrcFetch(streamApiUrl, origin + "/", signal);
     const json = await streamResp.json();
     if (String(json.status_code) !== "200" || !json.data) return [];
 
@@ -130,6 +157,7 @@ async function vidsrcExtract(type, tmdbId, season, episode) {
           host,
           fetch(`${host}/generate.php?api_token=${encodeURIComponent(config.apiToken)}`, {
             headers: { "User-Agent": UA, Accept: "application/json", Origin: origin, Referer: origin + "/" },
+            signal: signal ? AbortSignal.any([AbortSignal.timeout(6000), signal]) : AbortSignal.timeout(6000),
           })
             .then((r) => (r.ok ? r.text() : ""))
             .then((t) => {
@@ -176,6 +204,9 @@ const PROVIDER_TIMEOUT = 15000;
 const GRACE_AFTER_FIRST = 6000;
 const HARD_DEADLINE = 18000;
 const CHECK_TIMEOUT = 6000;
+// Never start the whole registry at once: a fan-out of ~25 scrapers (plus p-stream
+// sources) is what wedged the process. A small pool keeps memory and sockets bounded.
+const MAX_WORKERS = 5;
 // smaller than any real media segment; dead hosts often swap segments for 1x1 PNGs
 const MIN_SEGMENT_BYTES = 1024;
 
@@ -216,12 +247,26 @@ const PROVIDERS = [
 ];
 
 
-function withTimeout(promise, ms) {
+// `run` receives an AbortController signal so that a timed-out scrape can cancel its
+// in-flight fetches instead of leaving them (and their buffers) running in the background.
+function withTimeout(run, ms, controllers) {
+  const ac = new AbortController();
+  controllers?.add(ac);
   let timer;
+  const timedOut = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      ac.abort();
+      resolve([]);
+    }, ms);
+    timer.unref?.();
+  });
   return Promise.race([
-    promise,
-    new Promise((r) => (timer = setTimeout(() => r([]), ms))),
-  ]).finally(() => clearTimeout(timer));
+    Promise.resolve().then(() => run(ac.signal)),
+    timedOut,
+  ]).finally(() => {
+    clearTimeout(timer);
+    controllers?.delete(ac);
+  });
 }
 
 // Absolute URL for a playlist entry. Some hosts put a `token` only on the master URL and
@@ -292,44 +337,62 @@ async function isAlive(stream) {
   }
 }
 
-// tasks: [{ id, extract }] — runs all in parallel, returns live streams in task order.
-// Streams count as soon as their own liveness check passes, so one slow host doesn't
-// hold back the rest of its provider. Returns early once the grace window after the
+// tasks: [{ id, extract }] — runs at most MAX_WORKERS tasks at once, returns live streams
+// in task order. Streams count as soon as their own liveness check passes, so one slow host
+// doesn't hold back the rest of its provider. Returns early once the grace window after the
 // first live stream passes; onSettled gets the full set when the stragglers finish.
 export async function scrapeAll(type, tmdbId, season, episode, tasks = PROVIDERS, onSettled) {
   // slots[task][stream]: the stream once verified, false once it failed, undefined while checking
   const slots = tasks.map(() => []);
+  const controllers = new Set();
   let onLive = () => {};
-  const pending = tasks.map((p, i) =>
-    withTimeout(
-      Promise.resolve()
-        .then(() => p.extract(type, tmdbId, season, episode))
-        .then((streams) =>
-          Promise.all(
-            streams.map(async (s, j) => {
-              slots[i][j] = (await isAlive(s)) && s;
-              if (slots[i][j]) onLive();
-            }),
-          ),
-        )
-        .catch(() => {}),
-      p.timeout ?? PROVIDER_TIMEOUT,
-    ),
-  );
+  let next = 0;
+
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= tasks.length) return;
+      const p = tasks[i];
+      await withTimeout(
+        (signal) =>
+          Promise.resolve()
+            .then(() => p.extract(type, tmdbId, season, episode, signal))
+            .then((streams) =>
+              Promise.all(
+                streams.map(async (s, j) => {
+                  slots[i][j] = (await isAlive(s)) && s;
+                  if (slots[i][j]) onLive();
+                }),
+              ),
+            )
+            .catch(() => {}),
+        p.timeout ?? PROVIDER_TIMEOUT,
+        controllers,
+      );
+    }
+  };
+  const pending = Array.from({ length: Math.min(MAX_WORKERS, tasks.length) }, worker);
 
   const collect = () => slots.flatMap((s) => s.filter(Boolean));
   if (onSettled) Promise.all(pending).then(() => onSettled(collect()));
 
   await new Promise((resolve) => {
     let grace = null;
+    let finished = false;
     const hard = setTimeout(resolve, HARD_DEADLINE);
     const done = () => {
+      if (finished) return;
+      finished = true;
       clearTimeout(hard);
       clearTimeout(grace);
+      // Once the response is decided, cancel work that would otherwise linger and eat RAM.
+      for (const c of controllers) c.abort();
       resolve();
     };
     Promise.all(pending).then(done);
-    onLive = () => (grace ??= setTimeout(done, GRACE_AFTER_FIRST));
+    onLive = () => {
+      if (!finished && !grace) grace = setTimeout(done, GRACE_AFTER_FIRST);
+    };
   });
 
   return collect();

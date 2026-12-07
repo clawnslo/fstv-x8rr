@@ -4,6 +4,7 @@ import {
   targets,
 } from "../node_modules/@p-stream/providers/src/index.ts";
 import { tmdb } from "./tmdb.js";
+import { fetchAbortScope } from "./net.js";
 
 const providers = makeProviders({
   fetcher: makeStandardFetcher(fetch),
@@ -28,29 +29,49 @@ const EXCLUDED = new Map([
 // (some streamwish CDN nodes accept the connection and never answer, which would stall the whole source).
 const EMBED_TIMEOUT = 10000;
 const EMBED_GRACE = 1500;
+// p-stream embeds were all fanned out at once; bound them like the main provider pool.
+const EMBED_WORKERS = 4;
 
+// tasks: [(signal) => Promise<streams>]. Every task runs inside an abort scope so its
+// network work is cancelled when the cap/grace fires, not merely ignored by a Promise.race.
 function collectEmbeds(tasks) {
   return new Promise((resolve) => {
     const out = [];
     let pending = tasks.length;
+    if (!pending) return resolve([]);
+    let next = 0;
+    let finished = false;
     let grace = null;
+    const controllers = new Set();
     const done = () => {
+      if (finished) return;
+      finished = true;
       clearTimeout(cap);
       clearTimeout(grace);
+      for (const c of controllers) c.abort();
       resolve(out.slice());
     };
     const cap = setTimeout(done, EMBED_TIMEOUT);
-    for (const task of tasks) {
-      task
-        .then((streams) => {
+    cap.unref?.();
+
+    const worker = async () => {
+      while (!finished) {
+        const i = next++;
+        if (i >= tasks.length) return;
+        const ac = new AbortController();
+        controllers.add(ac);
+        try {
+          const streams = await tasks[i](ac.signal);
           out.push(...streams);
-          if (streams.length && !grace) grace = setTimeout(done, EMBED_GRACE);
-        })
-        .catch(() => {})
-        .finally(() => {
+          if (streams.length && !grace && !finished) grace = setTimeout(done, EMBED_GRACE);
+        } catch {
+        } finally {
+          controllers.delete(ac);
           if (--pending === 0) done();
-        });
-    }
+        }
+      }
+    };
+    for (let w = 0; w < Math.min(EMBED_WORKERS, tasks.length); w++) worker();
   });
 }
 
@@ -102,21 +123,28 @@ function convert(stream, id, name) {
   return [];
 }
 
-async function runSource(source, media) {
-  const out = await providers.runSourceScraper({ id: source.id, media });
+async function runSource(source, media, signal) {
+  // p-stream's runner API has no signal parameter, so put one in an async-local scope that
+  // net.js reads and combines with the fetcher's own signal. This is a real cancellation.
+  const scoped = (fn) => (signal ? fetchAbortScope.run(signal, fn) : fn());
+  const out = await scoped(() => providers.runSourceScraper({ id: source.id, media }));
   const streams = (out.stream || []).flatMap((s) => convert(s, source.id, source.name));
   if (streams.length || !out.embeds?.length) return streams;
 
   const embedNames = new Map(providers.listEmbeds().map((e) => [e.id, e.name]));
   return collectEmbeds(
-    out.embeds.map((e) =>
-      providers
-        .runEmbedScraper({ id: e.embedId, url: e.url })
-        .then((r) =>
-          (r.stream || []).flatMap((s) =>
-            convert(s, source.id, `${source.name} ${embedNames.get(e.embedId) || e.embedId}`),
-          ),
-        ),
+    out.embeds.map((e) => (embedSignal) =>
+      fetchAbortScope.run(
+        signal ? AbortSignal.any([signal, embedSignal]) : embedSignal,
+        () =>
+          providers
+            .runEmbedScraper({ id: e.embedId, url: e.url })
+            .then((r) =>
+              (r.stream || []).flatMap((s) =>
+                convert(s, source.id, `${source.name} ${embedNames.get(e.embedId) || e.embedId}`),
+              ),
+            ),
+      ),
     ),
   );
 }
@@ -130,10 +158,10 @@ export function pstreamTasks(type) {
     .map((s) => ({
       id: s.id,
       name: s.name,
-      extract: async (type, tmdbId, season, episode) => {
+      extract: async (type, tmdbId, season, episode, signal) => {
         mediaP ??= buildMedia(type, tmdbId, season, episode);
         try {
-          return await runSource(s, await mediaP);
+          return await runSource(s, await mediaP, signal);
         } catch {
           return [];
         }

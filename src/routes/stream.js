@@ -58,13 +58,24 @@ const CACHE_TTL = 20 * 60 * 1000;
 const CACHE_MAX = 200;
 const cache = new Map();
 
+// Expired entries were only noticed on a read of that exact key, so stale rows could fill
+// the whole map. Sweep on every scrape/write, then enforce the cap.
+function sweepCache() {
+  const now = Date.now();
+  for (const [k, v] of cache) {
+    if (now - v.at >= CACHE_TTL) cache.delete(k);
+  }
+}
+
 async function scrape(type, tmdbId, season, episode) {
+  sweepCache();
   const key = [type, tmdbId, season, episode].join(":");
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL) return hit.streams;
 
   const store = (streams) => {
     if (!streams.length) return;
+    sweepCache();
     cache.delete(key);
     cache.set(key, { at: Date.now(), streams });
     if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
@@ -95,6 +106,9 @@ router.get("/stream/tv/:tmdbId/:season/:episode", async (req, res) => {
 const BLOCKED_HEADERS = new Set(["host", "content-length", "connection", "range"]);
 const PASS_HEADERS = ["content-type", "content-length", "content-range", "accept-ranges"];
 const MAX_CHUNK = 8 * 1024 * 1024;
+// Max time to wait for upstream response headers; cleared once they arrive so playback
+// streams are not cut off mid-body.
+const PROXY_HEADER_TIMEOUT = 20000;
 
 // A stream's `headers` are sent on every upstream request; a null value removes a
 // default header instead (some CDNs reject any Referer at all).
@@ -119,6 +133,8 @@ router.get("/proxy", async (req, res) => {
 
   const ac = new AbortController();
   res.on("close", () => ac.abort());
+  const headerTimer = setTimeout(() => ac.abort(), PROXY_HEADER_TIMEOUT);
+  headerTimer.unref?.();
 
   try {
     const headers = upstreamHeaders(url, parseHeaders(req.query.headers));
@@ -133,7 +149,7 @@ router.get("/proxy", async (req, res) => {
       headers.Range = req.headers.range;
     }
 
-    const r = await fetch(url, { headers, signal: ac.signal });
+    const r = await fetch(url, { headers, signal: ac.signal }).finally(() => clearTimeout(headerTimer));
     if (!r.ok) return res.status(r.status).end();
 
     const ct = r.headers.get("content-type") || "";
@@ -177,6 +193,7 @@ router.get("/proxy", async (req, res) => {
     });
     Readable.fromWeb(rest).on("error", () => res.destroy()).pipe(res);
   } catch (e) {
+    clearTimeout(headerTimer);
     if (!res.headersSent) res.status(500).json({ error: e.message });
     else res.destroy();
   }
